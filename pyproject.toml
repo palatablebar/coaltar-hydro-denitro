@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "coaltar-hydro-denitro"
+version = "0.1.0"
+description = "Fixed-bed coal tar hydrocracking denitrogenation micro-batch gradient accumulation and permutation parity engine"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+coaltar-hydro-denitro = "coaltar_hydro_denitro.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
