@@ -20,8 +20,9 @@ Cross-module imports are restricted to public package exports and explicit contr
 - `hydro_grad_accum` -> `denitro_scale_norm`
 - `coking_drift_gate` -> `catalyst_bed_slice`, `reactor_shard_fold`
 - `bed_ckpt_ledger` -> standard library only (`sqlite3`)
-- `hydro_replay_bench` -> all six domain subpackages above
-- `pipeline` -> coordinates the six runtime subpackages
+- `train_eval_window` -> `catalyst_bed_slice`, `denitro_scale_norm`, `coking_drift_gate` (contracts)
+- `hydro_replay_bench` -> all seven domain subpackages above
+- `pipeline` -> coordinates the seven runtime subpackages
 - `http_api` -> `pipeline`, `hydro_replay_bench`
 - `cli` -> `pipeline`, `http_api`, `hydro_replay_bench`
 
@@ -37,7 +38,22 @@ Scaled feature sums, squared sums, weighted targets, and feature-target cross-pr
 Micro-batch gradients are evaluated against frozen step-start parameters and accumulated in exact rational sums inside a staged buffer. Finalization averages gradients by total active weight, adds L2 regularization on feature weights, clips by L2 norm threshold, applies a cycle-decay learning rate schedule, and updates parameters with diagonal second-moment damping. Any rollback restores committed parameters and wipes the staged buffer immediately.
 
 ### 3.4 SQLite WAL Ledger & Generation Fencing
-`BedCheckpointLedger` initializes `PRAGMA journal_mode=WAL` and executes all state transitions within explicit `BEGIN IMMEDIATE` transactions across three normalized tables: `bed_generations`, `catalyst_commits`, and `retracted_beds`. Optimistic generation checks reject stale writers (`409 Conflict`). Replaying a `batch_key` with an identical payload digest returns the cached commit receipt without double-application, whereas reusing a `batch_key` with a different payload digest raises a conflict error. Rollbacks mark superseded generations as `rolled_back` and issue a fresh monotonic generation ID carrying the restored snapshot so stale workers holding earlier generation tokens are fenced out.
+`BedCheckpointLedger` initializes `PRAGMA journal_mode=WAL` and executes all state transitions within explicit `BEGIN IMMEDIATE` transactions across three normalized tables: `bed_generations`, `catalyst_commits`, and `retracted_beds`. Optimistic generation checks reject stale writers (`409 Conflict`). Replaying a `batch_key` with an identical payload digest returns the cached commit receipt without double-application, whereas reusing a `batch_key` with a different payload digest raises a conflict error. Rollbacks mark superseded generations as `rolled_back` and issue a fresh monotonic generation ID carrying the restored snapshot so stale workers holding earlier generation tokens are fenced out. Each generation row also carries an optional fifth snapshot (`eval_json`) persisting the per-train evaluation window described below; older databases are migrated in place via `ALTER TABLE ... ADD COLUMN eval_json`.
+
+### 3.5 Per-Train Evaluation Windows & the Deterministic Merge Barrier
+`train_eval_window` exists because the online chain (§3.1–§3.3) is intentionally sequential: scaling statistics, fold readouts, and gradient steps all depend on commit boundaries, so a batch split by a service interruption or arriving out of order cannot reproduce the whole-batch result, and globally mixed scaling lets a high-nitrogen train skew a low-nitrogen train's evaluation.
+
+The window engine therefore keeps, per `reactor_train`, an exact sufficient-statistic accumulator over valid active readings only (bypassed, non-finite, and beyond-cutoff rows never enter): unweighted shifted central moments per feature (mirroring `denitro_scale_norm`) plus weighted raw fold sums `Σw, Σw·x, Σw·x², Σw·t, Σw·x·t` (mirroring `reactor_shard_fold`, but unscaled). All arithmetic runs in exact 50-digit decimal form and merges associatively and commutatively, so the merged state is a pure function of the accumulated sample *set* — independent of split points, arrival order, and crash/resume boundaries. Retraction subtracts the same sums exactly; sample-identity validation stays upstream (intake dedup, fold committed-ID checks, ledger batch-key idempotency), keeping the reducer O(trains) in memory.
+
+Evaluations are derived on demand from the merged state: per-train scaling statistics come from that train's own moments only, and the scaled fold readout is recomputed algebraically (`Σw·z = (Σw·x − μ·Σw)/σ` etc.) with the same 11-decimal quantization, yielding bit-identical results to a whole-batch legacy computation — for any train in isolation and for the merged fleet. Each train's coking index and quarantine flag are likewise computed from its own merged means against the configured baselines.
+
+**Merge-barrier policy.** Because the barrier is result-neutral, its placement is purely an operational cost decision, never a correctness one. The engine materializes a window (closes the reporting round and resets pending cursors) when any of three deterministic triggers fires, and reports the rationale with every decision:
+
+1. `sample_budget` — pending samples reach `window_max_samples`: materialize to bound memory and amortize evaluation cost (backstop, never a wait).
+2. `train_completeness` — every *known* train has reported since the last materialization (and pending ≥ `window_min_samples`): ready trains are never held waiting for laggards; silent trains simply fall into the next window, and their late data still merges into the identical cumulative evaluation.
+3. `read_pull` — an evaluation is requested while samples are pending: materialize lazily on read rather than blocking the submit path.
+
+The submit path thus never waits for stragglers (no "wait for all trains" semantics) and never pays per-train evaluation cost on every commit (evaluation is O(trains), derived at read or materialization time). The legacy online chain in `commit_batch` is preserved unchanged for compatibility; the window engine runs alongside it and is the authoritative, split-invariant evaluation surface exposed via commit responses, `GET /api/v1/beds/state`, and `GET /api/v1/beds/eval`.
 
 ## 4. Phase-2 Extension Hooks
 

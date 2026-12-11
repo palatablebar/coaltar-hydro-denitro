@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 class LedgerError(RuntimeError):
@@ -40,6 +40,7 @@ class GenerationRecord:
     drift_snapshot: dict[str, object]
     digest: str
     created_at: str
+    eval_snapshot: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

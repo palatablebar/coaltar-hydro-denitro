@@ -9,12 +9,14 @@
   "l2_regularization": 0.001,
   "max_grad_norm": 2.5,
   "second_moment_beta": 0.9,
-  "damping_epsilon": 1e-8,
+  "damping_epsilon": 1e-08,
   "drift_alert_threshold": 0.35,
   "quarantine_z_threshold": 3.5,
   "coking_temp_baseline_c": 395.0,
   "coking_pressure_baseline_mpa": 15.0,
   "db_path": ":memory:",
   "http_host": "0.0.0.0",
-  "http_port": 8000
+  "http_port": 8000,
+  "window_max_samples": 1024,
+  "window_min_samples": 1
 }

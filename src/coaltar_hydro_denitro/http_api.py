@@ -20,12 +20,14 @@ from .hydro_grad_accum import GradGenerationError
 from .hydro_replay_bench import HydroReplayBenchmarker
 from .pipeline import HydroDenitroPipeline, PipelineConfig
 from .reactor_shard_fold import ShardFoldError
+from .train_eval_window import TrainWindowError
 
 ROUTE_TABLE: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/healthz", "summary": "Liveness and SQLite WAL ledger check"},
     {"method": "GET", "path": "/routes", "summary": "List available HTTP endpoints"},
     {"method": "POST", "path": "/api/v1/beds/commit", "summary": "Commit catalyst bed telemetry batch"},
     {"method": "GET", "path": "/api/v1/beds/state", "summary": "Inspect active generation and weights"},
+    {"method": "GET", "path": "/api/v1/beds/eval", "summary": "Deterministic per-train denitrogenation evaluation"},
     {"method": "POST", "path": "/api/v1/beds/rollback", "summary": "Roll back to prior catalyst generation"},
     {"method": "POST", "path": "/api/v1/beds/parity", "summary": "Run six-mode numerical parity audit"},
 )
@@ -88,6 +90,11 @@ class HydroApiDispatcher:
                 if verb != "GET":
                     return 405, {"error": "method_not_allowed", "detail": "Use GET /api/v1/beds/state"}
                 return 200, self._pipeline.get_state()
+
+            if path == "/api/v1/beds/eval":
+                if verb != "GET":
+                    return 405, {"error": "method_not_allowed", "detail": "Use GET /api/v1/beds/eval"}
+                return 200, self._pipeline.get_evaluation()
 
             if path == "/api/v1/beds/commit":
                 if verb != "POST":
@@ -158,6 +165,7 @@ class HydroApiDispatcher:
             ScalerGenerationError,
             GradGenerationError,
             DriftGateGenerationError,
+            TrainWindowError,
         ) as exc:
             return 409, {"error": "conflict", "detail": str(exc)}
         except (ValueError, TypeError, TelemetryValidationError) as exc:

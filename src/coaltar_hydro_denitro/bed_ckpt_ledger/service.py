@@ -62,8 +62,17 @@ class BedCheckpointLedger:
                     "generation_id INTEGER PRIMARY KEY, parent_generation INTEGER, "
                     "restored_from_generation INTEGER, step_index INTEGER NOT NULL, "
                     "status TEXT NOT NULL, weights_json TEXT NOT NULL, scaler_json TEXT NOT NULL, "
-                    "fold_json TEXT NOT NULL, drift_json TEXT NOT NULL, digest TEXT NOT NULL, created_at TEXT NOT NULL)"
+                    "fold_json TEXT NOT NULL, drift_json TEXT NOT NULL, digest TEXT NOT NULL, "
+                    "created_at TEXT NOT NULL, eval_json TEXT NOT NULL DEFAULT '')"
                 )
+                gen_cols = {
+                    str(row[1])
+                    for row in self._conn.execute("PRAGMA table_info(bed_generations)").fetchall()
+                }
+                if "eval_json" not in gen_cols:
+                    self._conn.execute(
+                        "ALTER TABLE bed_generations ADD COLUMN eval_json TEXT NOT NULL DEFAULT ''"
+                    )
                 self._conn.execute(
                     "CREATE TABLE IF NOT EXISTS catalyst_commits ("
                     "batch_key TEXT PRIMARY KEY, generation_id INTEGER NOT NULL, payload_hash TEXT NOT NULL, "
@@ -88,6 +97,7 @@ class BedCheckpointLedger:
 
     @staticmethod
     def _to_record(row: sqlite3.Row) -> GenerationRecord:
+        eval_raw = row["eval_json"] if "eval_json" in row.keys() else ""
         return GenerationRecord(
             int(row["generation_id"]),
             None if row["parent_generation"] is None else int(row["parent_generation"]),
@@ -96,6 +106,7 @@ class BedCheckpointLedger:
             json.loads(str(row["scaler_json"])), json.loads(str(row["fold_json"])),
             json.loads(str(row["weights_json"])), json.loads(str(row["drift_json"])),
             str(row["digest"]), str(row["created_at"]),
+            json.loads(eval_raw) if eval_raw else {},
         )
 
     def _active_row(self) -> sqlite3.Row | None:
@@ -105,18 +116,18 @@ class BedCheckpointLedger:
 
     def _insert_generation(
         self, gen_id: int, parent: int | None, restored_from: int | None, step: int,
-        s_j: str, f_j: str, w_j: str, d_j: str, digest: str, now: str,
+        s_j: str, f_j: str, w_j: str, d_j: str, digest: str, now: str, e_j: str = "",
     ) -> None:
         self._conn.execute(
-            "INSERT INTO bed_generations VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (gen_id, parent, restored_from, step, "active", w_j, s_j, f_j, d_j, digest, now),
+            "INSERT INTO bed_generations VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (gen_id, parent, restored_from, step, "active", w_j, s_j, f_j, d_j, digest, now, e_j),
         )
 
     def _advance_generation(
         self, expected_generation: int, step_index: int,
         scaler_snapshot: Mapping[str, object], fold_snapshot: Mapping[str, object],
         optimizer_snapshot: Mapping[str, object], drift_snapshot: Mapping[str, object],
-        lock_label: str,
+        lock_label: str, eval_snapshot: Mapping[str, object] | None = None,
     ) -> tuple[int, str, str]:
         active = self._active_row()
         if active is None or int(active["generation_id"]) != expected_generation:
@@ -125,14 +136,16 @@ class BedCheckpointLedger:
         max_row = self._conn.execute("SELECT COALESCE(MAX(generation_id), -1) AS m FROM bed_generations").fetchone()
         next_gen = int(max_row["m"]) + 1
         s_j, f_j, w_j, d_j = _dump(scaler_snapshot), _dump(fold_snapshot), _dump(optimizer_snapshot), _dump(drift_snapshot)
+        e_j = "" if eval_snapshot is None else _dump(eval_snapshot)
         digest, now = _digest(s_j, f_j, w_j, d_j), _utc_now()
         self._conn.execute("UPDATE bed_generations SET status = 'superseded' WHERE generation_id = ?", (expected_generation,))
-        self._insert_generation(next_gen, expected_generation, None, step_index, s_j, f_j, w_j, d_j, digest, now)
+        self._insert_generation(next_gen, expected_generation, None, step_index, s_j, f_j, w_j, d_j, digest, now, e_j)
         return next_gen, digest, now
 
     def ensure_genesis_generation(
         self, scaler_snapshot: Mapping[str, object], fold_snapshot: Mapping[str, object],
         optimizer_snapshot: Mapping[str, object], drift_snapshot: Mapping[str, object],
+        eval_snapshot: Mapping[str, object] | None = None,
     ) -> GenerationRecord:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -143,7 +156,8 @@ class BedCheckpointLedger:
                     return self._to_record(existing)
                 s_j, f_j = _dump(scaler_snapshot), _dump(fold_snapshot)
                 w_j, d_j = _dump(optimizer_snapshot), _dump(drift_snapshot)
-                self._insert_generation(0, None, None, 0, s_j, f_j, w_j, d_j, _digest(s_j, f_j, w_j, d_j), _utc_now())
+                e_j = "" if eval_snapshot is None else _dump(eval_snapshot)
+                self._insert_generation(0, None, None, 0, s_j, f_j, w_j, d_j, _digest(s_j, f_j, w_j, d_j), _utc_now(), e_j)
                 row = self._conn.execute("SELECT * FROM bed_generations WHERE generation_id = 0").fetchone()
                 self._conn.execute("COMMIT")
                 return self._to_record(row)
@@ -185,6 +199,7 @@ class BedCheckpointLedger:
         scaler_snapshot: Mapping[str, object], fold_snapshot: Mapping[str, object],
         optimizer_snapshot: Mapping[str, object], drift_snapshot: Mapping[str, object],
         response_payload: Mapping[str, object],
+        eval_snapshot: Mapping[str, object] | None = None,
     ) -> CommitReceipt:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -201,6 +216,7 @@ class BedCheckpointLedger:
                 next_gen, digest, now = self._advance_generation(
                     expected_generation, step_index, scaler_snapshot, fold_snapshot,
                     optimizer_snapshot, drift_snapshot, "Optimistic lock",
+                    eval_snapshot=eval_snapshot,
                 )
                 enriched = {**response_payload, "generation_id": next_gen, "checkpoint_digest": digest}
                 self._conn.execute(
@@ -218,6 +234,7 @@ class BedCheckpointLedger:
         retracted_sample_ids: Sequence[str], reason: str,
         scaler_snapshot: Mapping[str, object], fold_snapshot: Mapping[str, object],
         optimizer_snapshot: Mapping[str, object], drift_snapshot: Mapping[str, object],
+        eval_snapshot: Mapping[str, object] | None = None,
     ) -> RetractionReceipt:
         sorted_ids = tuple(sorted(set(str(sid) for sid in retracted_sample_ids)))
         ids_json = json.dumps(list(sorted_ids), separators=(",", ":"))
@@ -236,6 +253,7 @@ class BedCheckpointLedger:
                 next_gen, _, now = self._advance_generation(
                     expected_generation, step_index, scaler_snapshot, fold_snapshot,
                     optimizer_snapshot, drift_snapshot, "Retraction lock",
+                    eval_snapshot=eval_snapshot,
                 )
                 self._conn.execute(
                     "INSERT INTO retracted_beds VALUES (?,?,?,?,?,?)",
@@ -280,6 +298,7 @@ class BedCheckpointLedger:
                     str(target["scaler_json"]), str(target["fold_json"]),
                     str(target["weights_json"]), str(target["drift_json"]),
                     str(target["digest"]), _utc_now(),
+                    str(target["eval_json"]) if "eval_json" in target.keys() else "",
                 )
                 new_row = self._conn.execute("SELECT * FROM bed_generations WHERE generation_id = ?", (fenced_gen,)).fetchone()
                 self._conn.execute("COMMIT")

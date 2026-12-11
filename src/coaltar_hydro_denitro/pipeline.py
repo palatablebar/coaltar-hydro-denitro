@@ -16,6 +16,7 @@ from .coking_drift_gate import CokingDriftConfig, CokingDriftGate
 from .denitro_scale_norm import DenitroScaleNormalizer
 from .hydro_grad_accum import GradAccumConfig, HydroGradientAccumulator
 from .reactor_shard_fold import ReactorShardFolder
+from .train_eval_window import TrainEvalWindowEngine, WindowMergePolicy
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,8 @@ class PipelineConfig:
     coking_temp_baseline_c: float = 395.0
     coking_pressure_baseline_mpa: float = 15.0
     db_path: str = ":memory:"
+    window_max_samples: int = 1024
+    window_min_samples: int = 1
 
     @classmethod
     def from_json_file(cls, path: Path | str | None = None) -> "PipelineConfig":
@@ -60,8 +63,18 @@ class PipelineConfig:
             "coking_temp_baseline_c": float(raw.get("coking_temp_baseline_c", 395.0)),
             "coking_pressure_baseline_mpa": float(raw.get("coking_pressure_baseline_mpa", 15.0)),
             "db_path": str(raw.get("db_path", ":memory:")),
+            "window_max_samples": int(raw.get("window_max_samples", 1024)),
+            "window_min_samples": int(raw.get("window_min_samples", 1)),
         }
         return cls(**fields)
+
+
+def _eval_dict(snapshot: object) -> dict[str, object]:
+    """Serialize a window evaluation without ledger-sequence metadata."""
+    return {
+        "overall": snapshot.overall.to_dict(),
+        "trains": [t.to_dict() for t in snapshot.trains],
+    }
 
 
 def _payload_hash(records: Sequence[BedTelemetrySample | Mapping[str, object]], cutoff: float | None) -> str:
@@ -94,8 +107,18 @@ class HydroDenitroPipeline:
                 cfg.coking_temp_baseline_c, cfg.coking_pressure_baseline_mpa,
             )
         )
+        self._window = TrainEvalWindowEngine(
+            quantize_decimals=cfg.quantize_decimals,
+            policy=WindowMergePolicy(
+                max_pending_samples=cfg.window_max_samples,
+                min_pending_samples=cfg.window_min_samples,
+            ),
+            drift_config=self._drift.config,
+        )
         self._ledger = BedCheckpointLedger(cfg.db_path)
-        active = self._ledger.ensure_genesis_generation(*self._snapshots())
+        active = self._ledger.ensure_genesis_generation(
+            *self._snapshots(), eval_snapshot=self._window.export_snapshot()
+        )
         self._sync_modules(active)
 
     @property
@@ -118,6 +141,7 @@ class HydroDenitroPipeline:
         self._folder.restore_snapshot(record.fold_snapshot, gen_id)
         self._grad.restore_snapshot(record.optimizer_snapshot, gen_id)
         self._drift.restore_snapshot(record.drift_snapshot, gen_id)
+        self._window.restore_snapshot(record.eval_snapshot, gen_id)
 
     def stage_uncommitted_micro_batch(
         self,
@@ -168,6 +192,10 @@ class HydroDenitroPipeline:
                 step = self._grad.finalize_step(exp_gen, next_gen)
                 readout = self._folder.quantize_readout()
                 drift = self._drift.evaluate_batch(sliced.active_samples, readout, exp_gen, next_gen)
+                merge_decision = self._window.merge_samples(sliced.active_samples, generation=next_gen)
+                if merge_decision.materialize:
+                    self._window.materialize(generation=next_gen)
+                evaluation = self._window.evaluate_all()
                 body: dict[str, object] = {
                     "batch_key": batch_key, "replayed": False, "step_index": step.step_index,
                     "active_samples_committed": len(sliced.active_samples),
@@ -179,9 +207,12 @@ class HydroDenitroPipeline:
                     "drift_magnitude": drift.drift_magnitude, "drift_alert": drift.drift_alert,
                     "quarantined_beds": list(drift.quarantined_beds),
                     "normalized_weights": dict(drift.normalized_weights),
+                    "evaluation": _eval_dict(evaluation),
+                    "merge_decision": merge_decision.to_dict(),
                 }
                 receipt = self._ledger.commit_generation(
-                    batch_key, p_hash, exp_gen, step.step_index, len(sliced.active_samples), *self._snapshots(), body
+                    batch_key, p_hash, exp_gen, step.step_index, len(sliced.active_samples),
+                    *self._snapshots(), body, eval_snapshot=self._window.export_snapshot(),
                 )
                 self._sync_modules(self._ledger.get_active_generation())
                 return {**receipt.response_payload, "replayed": receipt.replayed}
@@ -208,9 +239,11 @@ class HydroDenitroPipeline:
                 scaled_before = self._scaler.transform_samples(sliced.active_samples)
                 delta = self._folder.apply_retraction(scaled_before, exp_gen, next_gen)
                 self._scaler.retract_samples(sliced.active_samples, exp_gen, next_gen)
+                self._window.subtract_samples(sliced.active_samples, generation=next_gen)
                 receipt = self._ledger.record_retraction(
                     retraction_key, batch_key, exp_gen, self._grad.state.step_index,
                     delta.retracted_ids, reason, *self._snapshots(),
+                    eval_snapshot=self._window.export_snapshot(),
                 )
                 self._sync_modules(self._ledger.get_active_generation())
                 readout = self._folder.quantize_readout()
@@ -219,6 +252,7 @@ class HydroDenitroPipeline:
                     "generation_id": receipt.generation_id, "retracted_sample_ids": list(receipt.retracted_sample_ids),
                     "reason": receipt.reason, "replayed": receipt.replayed,
                     "remaining_active_count": readout.active_count, "readout_digest": readout.readout_digest,
+                    "evaluation": _eval_dict(self._window.evaluate_all()),
                 }
             except Exception:
                 self._sync_modules(active)
@@ -241,10 +275,33 @@ class HydroDenitroPipeline:
                 "quarantined_beds": sorted(self._drift.state.quarantined_beds),
             }
 
+    def get_evaluation(self) -> dict[str, object]:
+        """Deterministic per-train and overall denitrogenation evaluation.
+
+        Derived on demand from the merged exact sufficient statistics, so the
+        report is identical for any split, ordering, or crash-resume sequence of
+        the same valid readings. Each train is scaled and assessed exclusively
+        from its own valid (non-bypassed, in-window) readings.
+        """
+        with self._lock:
+            active = self._ledger.get_active_generation()
+            decision = self._window.decide("read")
+            if decision.materialize:
+                self._window.materialize(generation=active.generation_id)
+            snapshot = self._window.evaluate_all()
+            return {
+                "generation_id": active.generation_id,
+                "overall": snapshot.overall.to_dict(),
+                "trains": [t.to_dict() for t in snapshot.trains],
+                "merge_decision": decision.to_dict(),
+                "materialized_count": self._window.state.materialized_count,
+            }
+
     def get_state(self) -> dict[str, object]:
         with self._lock:
             active = self._ledger.get_active_generation()
             readout = self._folder.quantize_readout()
+            evaluation = self._window.evaluate_all()
             return {
                 "generation_id": active.generation_id,
                 "restored_from_generation": active.restored_from_generation,
@@ -264,4 +321,13 @@ class HydroDenitroPipeline:
                      "std_dev": str(s.std_dev), "fallback": s.scale_fallback_used}
                     for s in self._scaler.snapshot_stats()
                 ],
+                "window_evaluation": {
+                    "pending_samples": self._window.state.pending_samples,
+                    "materialized_count": self._window.state.materialized_count,
+                    "known_trains": list(self._window.state.known_trains),
+                    "overall_readout_digest": evaluation.overall.readout_digest,
+                    "train_readout_digests": {
+                        t.scope: t.readout_digest for t in evaluation.trains
+                    },
+                },
             }

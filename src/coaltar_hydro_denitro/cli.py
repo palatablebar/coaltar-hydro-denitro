@@ -95,7 +95,8 @@ def run_bench_command(items: int = 300, batches: int = 15, seed: int = 42) -> di
     """Execute bounded-memory benchmark and return serializable telemetry."""
     bench = HydroReplayBenchmarker()
     report = bench.run_memory_benchmark(items=items, batches=batches, seed=seed)
-    return {"command": "bench", **report.to_dict()}
+    window = bench.run_window_eval_benchmark(items=items, batches=batches, seed=seed)
+    return {"command": "bench", **report.to_dict(), "window_eval": window.to_dict()}
 
 
 def run_fault_replay_command(seed: int = 77) -> dict[str, object]:

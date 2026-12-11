@@ -17,6 +17,7 @@ from ..coking_drift_gate.service import CokingDriftGate
 from ..denitro_scale_norm.service import DenitroScaleNormalizer
 from ..hydro_grad_accum.service import HydroGradientAccumulator
 from ..reactor_shard_fold.service import ReactorShardFolder
+from ..train_eval_window.service import TrainEvalWindowEngine
 from .contracts import (
     FaultReplayReport,
     FaultScenarioCheck,
@@ -244,3 +245,35 @@ class HydroReplayBenchmarker:
         p95_idx = min(len(latencies) - 1, max(0, int(math.ceil(0.95 * len(latencies))) - 1))
         throughput = items / (elapsed_ms / 1000.0) if elapsed_ms > 0 else float(items)
         return MemoryBenchReport(items, len(chunks), elapsed_ms, throughput, latencies[p95_idx], peak_bytes / 1024.0, peak_bytes / float(items), readout.readout_digest)
+
+    def run_window_eval_benchmark(self, items: int = 1000, batches: int = 20, seed: int = 42) -> MemoryBenchReport:
+        """Profile the merge-only submit path plus one deterministic window evaluation.
+
+        Each chunk is filtered and merged into per-train exact sufficient
+        statistics (no scaling, folding, or gradient math on the submit path);
+        the evaluation is derived exactly once at the end. This is the cost
+        profile that must stay at or below the legacy per-chunk pipeline.
+        """
+        if items <= 0 or batches <= 0:
+            raise ValueError("items and batches must be positive")
+        batch_size = max(1, (items + batches - 1) // batches)
+        chunks = self._slicer.slice_micro_batches(self.generate_synthetic_bed_samples(items, seed=seed), batch_size)
+        engine = TrainEvalWindowEngine(quantize_decimals=self._quantize_decimals)
+        tracemalloc.start()
+        try:
+            latencies = []
+            t0 = time.perf_counter()
+            for chunk in chunks:
+                bt0 = time.perf_counter()
+                sliced = self._slicer.intake_and_filter(chunk, BedSlicePolicy(cutoff_cycle_hour=None))
+                engine.merge_samples(sliced.active_samples)
+                latencies.append((time.perf_counter() - bt0) * 1000.0)
+            snapshot = engine.evaluate_all()
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        latencies.sort()
+        p95_idx = min(len(latencies) - 1, max(0, int(math.ceil(0.95 * len(latencies))) - 1))
+        throughput = items / (elapsed_ms / 1000.0) if elapsed_ms > 0 else float(items)
+        return MemoryBenchReport(items, len(chunks), elapsed_ms, throughput, latencies[p95_idx], peak_bytes / 1024.0, peak_bytes / float(items), snapshot.overall.readout_digest)
